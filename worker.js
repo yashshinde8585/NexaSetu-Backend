@@ -1,8 +1,11 @@
+const mongoose = require('mongoose');
 const config = require('./src/config/config');
 const logger = require('./src/utils/logger');
-const { connectRedis, getRedisClient } = require('./src/config/redis');
-const mongoose = require('mongoose');
-
+const {
+  connectRedis,
+  getRedisClient,
+  isQueueConnected,
+} = require('./src/config/redis');
 const {
   initOrchestratorQueue,
   initOrchestratorWorker,
@@ -15,29 +18,77 @@ const {
   initStorageQueue,
   initStorageWorker,
 } = require('./src/jobs/storageQueue');
-
 const workerManager = require('./src/utils/workerManager');
 
 async function startWorker() {
+  const startupStart = Date.now();
+  const warnings = [];
+
   try {
-    logger.info('[Worker] Starting background worker process');
+    logger.debug(`[Worker] Starting background worker process (${config.env})`);
 
     const connectDB = require('./src/config/db');
+    const [redisResult, dbResult] = await Promise.all([
+      connectRedis(),
+      connectDB(),
+    ]);
 
-    await Promise.all([connectRedis(), connectDB()]);
-
-    logger.debug('[Worker] Database and Redis connected');
+    if (!redisResult.ready) {
+      warnings.push(
+        `Redis is not ready (${redisResult.error || 'connection pending'}). Workers are waiting for Redis.`
+      );
+    }
 
     initOrchestratorQueue();
     initAiExtractionQueue();
     await initStorageQueue();
-    logger.info('[Queues] Worker queues registered');
 
     initOrchestratorWorker();
     initAiExtractionWorker();
     initStorageWorker();
 
-    logger.info('[Workers] Background workers started');
+    const durationMs = Date.now() - startupStart;
+    const queueStatus = isQueueConnected() ? 'ready' : 'degraded';
+    const workerCount = workerManager.getWorkerCount();
+    const queueCount = workerManager.getQueueCount();
+
+    if (config.isProduction) {
+      logger.info('[Worker] Background Worker Process Ready', {
+        environment: config.env,
+        durationMs,
+        logLevel: logger.level,
+        services: {
+          mongodb: dbResult?.status || 'ready',
+          redis: {
+            status: redisResult.ready ? 'ready' : 'degraded',
+            version: redisResult.version || undefined,
+          },
+          queues: queueStatus,
+          workers: queueStatus,
+        },
+        queueCount,
+        workerCount,
+        warnings,
+      });
+    } else {
+      const redisLabel = redisResult.version
+        ? `${redisResult.ready ? 'ready' : 'degraded'} (v${redisResult.version})`
+        : redisResult.ready
+          ? 'ready'
+          : 'degraded';
+      logger.info(
+        [
+          `[Worker] Background Worker Process Ready (${durationMs}ms)`,
+          `  Environment : ${config.env}`,
+          `  Log Level   : ${logger.level}${config.logging.debug ? ' (DEBUG)' : ''}`,
+          `  Services    : MongoDB=${dbResult?.status || 'ready'} | Redis=${redisLabel} | Queues=${queueCount} (${queueStatus}) | Workers=${workerCount} (${queueStatus})`,
+        ].join('\n')
+      );
+    }
+
+    warnings.forEach((warning) => {
+      logger.warn(`[Worker Warning] ${warning}`);
+    });
 
     const shutdown = async (signal) => {
       logger.info(`[Shutdown] Received ${signal}, closing workers...`);
@@ -60,11 +111,11 @@ async function startWorker() {
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('SIGINT', () => shutdown('SIGINT'));
   } catch (err) {
-    logger.error(`[Worker] Startup failed: ${err.message}`);
+    logger.error(`[Worker] Startup failed: ${err.message}`, {
+      stack: err.stack,
+    });
     process.exit(1);
   }
 }
-
-const { getBullRedisClient } = require('./src/config/redis');
 
 startWorker();

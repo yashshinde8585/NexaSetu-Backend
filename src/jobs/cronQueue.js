@@ -20,18 +20,28 @@ const initCronQueue = async () => {
     },
   });
 
-  try {
-    await cronQueue.add(
-      'morning-diagnostic',
-      {},
-      {
-        repeat: { cron: '0 8 * * *' },
-        jobId: 'daily-morning-diagnostic',
-      }
+  cronQueue.on('error', (err) => {
+    logger.debug(`[Queues] Cron queue error: ${err.message}`);
+  });
+
+  if (connection.status === 'ready') {
+    try {
+      await cronQueue.add(
+        'morning-diagnostic',
+        {},
+        {
+          repeat: { cron: '0 8 * * *' },
+          jobId: 'daily-morning-diagnostic',
+        }
+      );
+      logger.debug('[Jobs] Cron repeatable jobs registered');
+    } catch (err) {
+      logger.error(`[Jobs] Failed to register cron jobs: ${err.message}`);
+    }
+  } else {
+    logger.warn(
+      '[Jobs] Skipped cron repeatable job registration (Redis not ready)'
     );
-    logger.debug('[Jobs] Cron repeatable jobs registered');
-  } catch (err) {
-    logger.error(`[Jobs] Failed to register cron jobs: ${err.message}`);
   }
 
   workerManager.registerQueue(cronQueue);

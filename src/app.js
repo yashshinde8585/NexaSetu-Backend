@@ -5,11 +5,8 @@ const cookieParser = require('cookie-parser');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const config = require('./config/config');
-const { isRedisConnected } = require('./config/redis');
-const logger = require('./utils/logger');
 const SmartRateLimitStore = require('./utils/SmartRateLimitStore');
 const mongoSanitize = require('./middlewares/nosqlSanitizeMiddleware');
-const crypto = require('crypto');
 
 const app = express();
 
@@ -94,33 +91,6 @@ app.use(normalizeUnicode);
 app.use(idempotency());
 
 app.use(timeoutHandler(15000));
-
-const { runWithContext } = require('./utils/context');
-
-app.use((req, res, next) => {
-  const requestId = req.headers['x-request-id'] || crypto.randomUUID();
-  req.id = requestId;
-  const start = Date.now();
-
-  runWithContext({ requestId }, () => {
-    let logged = false;
-    const logRequest = () => {
-      if (logged) return;
-      logged = true;
-      const duration = Date.now() - start;
-      const status = res.statusCode;
-      const finished = res.writableFinished || res.finished;
-      logger.info(
-        `[API] ${req.method} ${req.url} - ${status} [${duration}ms]${finished ? '' : ' (aborted)'}`
-      );
-    };
-
-    res.on('finish', logRequest);
-    res.on('close', logRequest);
-
-    next();
-  });
-});
 
 const createLimiter = (prefix, max, windowMs = 60 * 60 * 1000) =>
   rateLimit({

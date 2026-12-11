@@ -22,19 +22,29 @@ const initStorageQueue = async () => {
     },
   });
 
-  try {
-    await storageQueue.add(
-      'cleanup-orphans',
-      {},
-      {
-        repeat: { cron: '0 3 * * *' },
-        jobId: 'daily-orphan-cleanup',
-      }
-    );
-    logger.debug('[Jobs] Storage cleanup job registered');
-  } catch (err) {
-    logger.error(
-      `[Jobs] Failed to register storage cleanup job: ${err.message}`
+  storageQueue.on('error', (err) => {
+    logger.debug(`[Queues] Storage queue error: ${err.message}`);
+  });
+
+  if (connection.status === 'ready') {
+    try {
+      await storageQueue.add(
+        'cleanup-orphans',
+        {},
+        {
+          repeat: { cron: '0 3 * * *' },
+          jobId: 'daily-orphan-cleanup',
+        }
+      );
+      logger.debug('[Jobs] Storage cleanup job registered');
+    } catch (err) {
+      logger.error(
+        `[Jobs] Failed to register storage cleanup job: ${err.message}`
+      );
+    }
+  } else {
+    logger.warn(
+      '[Jobs] Skipped storage cleanup job registration (Redis not ready)'
     );
   }
 

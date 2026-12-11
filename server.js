@@ -1,6 +1,12 @@
+const http = require('http');
+const mongoose = require('mongoose');
 const config = require('./src/config/config');
 const logger = require('./src/utils/logger');
-const { connectRedis, getRedisClient } = require('./src/config/redis');
+const {
+  connectRedis,
+  getRedisClient,
+  isQueueConnected,
+} = require('./src/config/redis');
 const {
   initOrchestratorQueue,
   initOrchestratorWorker,
@@ -19,33 +25,95 @@ const {
 } = require('./src/jobs/magicBarQueue');
 const { initCronQueue, initCronWorker } = require('./src/jobs/cronQueue');
 const workerManager = require('./src/utils/workerManager');
-const http = require('http');
-const mongoose = require('mongoose');
+const { notify } = require('./src/utils/notify');
+
+const logStartupSummary = ({
+  durationMs,
+  serverUrl,
+  services,
+  workerCount,
+  queueCount,
+  warnings,
+}) => {
+  if (config.isProduction) {
+    logger.info('[Startup] NexaSetu Backend Ready', {
+      environment: config.env,
+      serverUrl,
+      durationMs,
+      logLevel: logger.level,
+      services,
+      queueCount,
+      workerCount,
+      warnings,
+    });
+  } else {
+    const redisLabel = services.redis.version
+      ? `${services.redis.status} (v${services.redis.version})`
+      : services.redis.status;
+    const workerLabel =
+      workerCount > 0 ? `${workerCount} ${services.workers}` : '0 (disabled)';
+
+    const lines = [
+      `[Startup] NexaSetu Backend Ready (${durationMs}ms)`,
+      `  Environment : ${config.env}`,
+      `  Server URL  : ${serverUrl}`,
+      `  Log Level   : ${logger.level}${config.logging.debug ? ' (DEBUG)' : ''}`,
+      `  Services    : MongoDB=${services.mongodb} | Redis=${redisLabel} | Socket.IO=${services.socket} | Queues=${queueCount} (${services.queues}) | Workers=${workerLabel}`,
+    ];
+    logger.info(lines.join('\n'));
+  }
+
+  warnings.forEach((warning) => {
+    logger.warn(`[Startup Warning] ${warning}`);
+  });
+};
 
 async function bootstrap() {
+  const startupStart = Date.now();
+  const warnings = [];
+
   try {
-    logger.info(`[Startup] Starting backend (${config.env})`);
+    logger.debug(`[Startup] Bootstrapping backend (${config.env})`);
 
     const connectDB = require('./src/config/db');
-    const infraPromise = Promise.all([connectRedis(), connectDB()]);
+    const [redisResult, dbResult] = await Promise.all([
+      connectRedis(),
+      connectDB(),
+    ]);
+
+    if (!redisResult.ready) {
+      warnings.push(
+        `Redis is not ready (${redisResult.error || 'connection pending'}). Cache, rate limiting, and queues are running in degraded mode.`
+      );
+    }
 
     initOrchestratorQueue();
     initAiExtractionQueue();
     initMagicBarQueue();
-    initCronQueue();
+    await initCronQueue();
     await initStorageQueue();
-    logger.info('[Queues] All 5 queues registered');
 
-    if (process.env.RUN_WORKERS === 'true') {
+    const workersEnabled = process.env.RUN_WORKERS === 'true';
+    let workersStatus = 'disabled';
+
+    if (workersEnabled) {
       initOrchestratorWorker();
       initAiExtractionWorker();
       initStorageWorker();
       initMagicBarWorker();
       initCronWorker();
-      logger.info('[Workers] All 5 workers started');
+      workersStatus = isQueueConnected() ? 'ready' : 'degraded';
+    } else {
+      warnings.push(
+        'Background workers are disabled in this process (RUN_WORKERS !== "true").'
+      );
     }
 
-    await infraPromise;
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      warnings.push(
+        'Supabase credentials missing; storage cleanup jobs will fail if triggered.'
+      );
+    }
 
     const app = require('./src/app');
     const socketIO = require('./src/socket');
@@ -59,10 +127,45 @@ async function bootstrap() {
     logger.debug('[Startup] HTTP server timeouts configured');
 
     socketIO.init(server);
+    const socketStatus = await socketIO.waitForSocketReady();
+    if (!socketStatus.ready) {
+      warnings.push(
+        `Socket.IO Redis adapter is degraded (${socketStatus.error || 'not ready'}).`
+      );
+    }
+
     cronService.start();
 
-    server.listen(config.port, () => {
-      logger.info(`[Server] Listening on port ${config.port} (${config.env})`);
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(config.port, () => {
+        server.removeListener('error', reject);
+        resolve();
+      });
+    });
+
+    const durationMs = Date.now() - startupStart;
+    const serverUrl =
+      process.env.SERVER_URL ||
+      process.env.RENDER_EXTERNAL_URL ||
+      `http://localhost:${config.port}`;
+
+    logStartupSummary({
+      durationMs,
+      serverUrl,
+      services: {
+        mongodb: dbResult?.status || 'ready',
+        redis: {
+          status: redisResult.ready ? 'ready' : 'degraded',
+          version: redisResult.version || undefined,
+        },
+        socket: socketStatus.ready ? 'ready' : 'degraded',
+        queues: isQueueConnected() ? 'ready' : 'degraded',
+        workers: workersStatus,
+      },
+      queueCount: workerManager.getQueueCount(),
+      workerCount: workerManager.getWorkerCount(),
+      warnings,
     });
 
     const shutdown = async (signal) => {
@@ -94,14 +197,14 @@ async function bootstrap() {
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('SIGINT', () => shutdown('SIGINT'));
   } catch (err) {
-    logger.error(`[Startup] Bootstrap failed: ${err.message}`);
+    logger.error(`[Startup] Bootstrap failed: ${err.message}`, {
+      stack: err.stack,
+    });
     process.exit(1);
   }
 }
 
-const { notify } = require('./src/utils/notify');
-
-process.on('unhandledRejection', (reason, promise) => {
+process.on('unhandledRejection', (reason, _promise) => {
   logger.error(
     '[UNHANDLED-REJECTION] Promise rejection unhandled: %s',
     reason?.stack || reason
@@ -115,9 +218,10 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 process.on('uncaughtException', async (err) => {
+  logger.error(`[UNCAUGHT-EXCEPTION] ${err.message}`, { stack: err.stack });
   await notify('CRITICAL', `Uncaught Exception: ${err.message}`, {
     stack: err.stack,
-  });
+  }).catch(() => {});
   process.exit(1);
 });
 
