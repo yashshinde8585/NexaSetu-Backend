@@ -9,7 +9,7 @@ const logger = require('../utils/logger');
 const SERVICE_NAME = 'Jobs';
 
 const start = () => {
-  logger.info(`[${SERVICE_NAME}] Scheduled jobs managed by BullMQ`);
+  logger.debug(`[${SERVICE_NAME}] Scheduled jobs managed by BullMQ`);
 };
 
 const runMorningDiagnostic = async () => {

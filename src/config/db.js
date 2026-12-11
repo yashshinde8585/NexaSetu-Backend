@@ -19,7 +19,12 @@ const connectDB = async () => {
       serverSelectionTimeoutMS: 5000, // Fail fast to prevent request hang during outages
       heartbeatFrequencyMS: 10000,
     });
-    logger.info(`[DB] MongoDB connected (${config.env})`);
+    logger.debug(`[DB] MongoDB connected (${config.env})`);
+    return {
+      status: 'ready',
+      host: mongoose.connection.host,
+      name: mongoose.connection.name,
+    };
   } catch (error) {
     logger.error(`[DB] MongoDB connection failed: ${error.message}`);
     process.exit(1);

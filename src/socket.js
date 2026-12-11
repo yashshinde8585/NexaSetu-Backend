@@ -5,11 +5,12 @@ const jwt = require('jsonwebtoken');
 const cookie = require('cookie');
 const config = require('./config/config');
 const logger = require('./utils/logger');
-const { createClient } = require('./config/redis');
-const { canAccessResource } = require('./utils/authHelpers');
+const { createClient, waitForClientReady } = require('./config/redis');
 
 let io;
 let emitter;
+let socketPubClient;
+let socketSubClient;
 
 const EVENTS = {
   CONNECTION: 'connection',
@@ -33,14 +34,17 @@ const EVENTS = {
 
 const init = (server) => {
   try {
-    const pubClient = createClient('SocketPub', {
+    socketPubClient = createClient('SocketPub', {
       maxRetriesPerRequest: null,
       enableReadyCheck: true,
     });
-    const subClient = createClient('SocketSub', {
+    socketSubClient = createClient('SocketSub', {
       maxRetriesPerRequest: null,
       enableReadyCheck: true,
     });
+
+    const pubClient = socketPubClient;
+    const subClient = socketSubClient;
 
     emitter = new Emitter(pubClient);
 
@@ -195,7 +199,7 @@ const init = (server) => {
       });
     });
 
-    logger.info('[Socket] Real-time server initialized');
+    logger.debug('[Socket] Real-time server initialized');
     return io;
   } catch (err) {
     logger.error(`[Socket] Initialization failed: ${err.message}`);
@@ -235,4 +239,26 @@ const close = async () => {
   }
 };
 
-module.exports = { init, getIO, getEmitter, close, EVENTS };
+const waitForSocketReady = async (timeoutMs = 3000) => {
+  if (!io) {
+    return { ready: false, error: 'Socket.IO not initialized' };
+  }
+  const [pubStatus, subStatus] = await Promise.all([
+    waitForClientReady(socketPubClient, timeoutMs),
+    waitForClientReady(socketSubClient, timeoutMs),
+  ]);
+  const ready = pubStatus.ready && subStatus.ready;
+  return {
+    ready,
+    error: pubStatus.error || subStatus.error || null,
+  };
+};
+
+module.exports = {
+  init,
+  getIO,
+  getEmitter,
+  waitForSocketReady,
+  close,
+  EVENTS,
+};
