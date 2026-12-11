@@ -119,9 +119,14 @@ const shutdown = async () => {
   logger.info('[WORKER-MANAGER] Graceful shutdown complete.');
 };
 
+const getWorkerCount = () => workers.length;
+const getQueueCount = () => queues.length;
+
 module.exports = {
   registerWorker,
   registerQueue,
   getHealthReport,
+  getWorkerCount,
+  getQueueCount,
   shutdown,
 };

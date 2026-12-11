@@ -4,6 +4,7 @@ const logger = require('../utils/logger');
 
 let redisClient;
 let bullRedisClient;
+let redisVersion = null;
 
 const logThrottle = {
   lastError: 0,
@@ -55,30 +56,100 @@ const createClient = (name, options = {}) => {
   return client;
 };
 
-const connectRedis = async () => {
+const waitForClientReady = (client, timeoutMs = 5000) => {
+  if (!client) {
+    return Promise.resolve({ ready: false, error: 'Client not initialized' });
+  }
+  if (client.status === 'ready') {
+    return Promise.resolve({ ready: true });
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const cleanup = () => {
+      client.removeListener('ready', onReady);
+      client.removeListener('error', onError);
+      clearTimeout(timer);
+    };
+
+    const onReady = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ ready: true });
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ ready: false, error: err?.message || 'Connection error' });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        ready: client.status === 'ready',
+        error: `Timed out after ${timeoutMs}ms (status: ${client.status})`,
+      });
+    }, timeoutMs);
+
+    client.once('ready', onReady);
+    client.once('error', onError);
+  });
+};
+
+const connectRedis = async ({ waitForReady = true, timeoutMs = 5000 } = {}) => {
   try {
     redisClient = createClient('CacheClient', { enableReadyCheck: true });
     bullRedisClient = createClient('QueueClient', {
       maxRetriesPerRequest: null,
     });
 
-    redisClient.once('ready', async () => {
+    if (!waitForReady) {
+      return {
+        redisClient,
+        bullRedisClient,
+        ready: isRedisConnected() && isQueueConnected(),
+        version: redisVersion,
+      };
+    }
+
+    const [cacheStatus, queueStatus] = await Promise.all([
+      waitForClientReady(redisClient, timeoutMs),
+      waitForClientReady(bullRedisClient, timeoutMs),
+    ]);
+
+    if (cacheStatus.ready) {
       try {
         const info = await redisClient.info('server');
-        const versionMatch = info.match(/redis_version:([0-9\.]+)/);
-        const version = versionMatch ? versionMatch[1] : 'unknown';
-        logger.info(`[Redis] Connection ready (v${version})`);
-      } catch (err) {
-        logger.info('[Redis] Connection ready');
+        const versionMatch = info.match(/redis_version:([0-9.]+)/);
+        redisVersion = versionMatch ? versionMatch[1] : 'unknown';
+        logger.debug(`[Redis] Connection ready (v${redisVersion})`);
+      } catch (_err) {
+        logger.debug('[Redis] Connection ready');
       }
-    });
+    }
 
-    return { redisClient, bullRedisClient };
+    const ready = cacheStatus.ready && queueStatus.ready;
+    const error = cacheStatus.error || queueStatus.error || null;
+
+    return {
+      redisClient,
+      bullRedisClient,
+      ready,
+      version: redisVersion,
+      error,
+    };
   } catch (err) {
     logger.error(`[Redis] Initialization failed: ${err.message}`);
     throw err;
   }
 };
+
+const getRedisVersion = () => redisVersion;
 
 const getRedisClient = () => redisClient;
 const getBullRedisClient = () => bullRedisClient;
@@ -118,6 +189,8 @@ module.exports = {
   createClient,
   getRedisClient,
   getBullRedisClient,
+  getRedisVersion,
+  waitForClientReady,
   isRedisConnected,
   isQueueConnected,
   withTimeout,

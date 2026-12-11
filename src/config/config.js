@@ -1,7 +1,6 @@
 const dotenv = require('dotenv');
-const path = require('path');
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const env = process.env.NODE_ENV || 'development';
 const isProduction = env === 'production';
@@ -101,7 +100,17 @@ const config = {
   },
 
   logging: {
-    level: process.env.LOG_LEVEL || (isProduction ? 'info' : 'debug'),
+    level: process.env.LOG_LEVEL
+      ? process.env.LOG_LEVEL.trim().toLowerCase()
+      : process.env.DEBUG === 'true' || process.env.DEBUG === '1'
+        ? 'debug'
+        : isProduction
+          ? 'info'
+          : 'debug',
+    debug:
+      process.env.DEBUG === 'true' ||
+      process.env.DEBUG === '1' ||
+      (process.env.LOG_LEVEL || '').trim().toLowerCase() === 'debug',
   },
 
   security: {
