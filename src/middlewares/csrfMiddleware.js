@@ -41,7 +41,17 @@ const csrfProtection = () => {
       return next();
     }
 
-    // 4. Verify CSRF token for all other unsafe methods
+    // 4. Skip CSRF check for explicit Bearer token requests (not vulnerable to ambient cookie CSRF)
+    const authHeader = req.headers.authorization || req.headers.Authorization;
+    if (
+      typeof authHeader === 'string' &&
+      authHeader.startsWith('Bearer ') &&
+      authHeader.slice(7).trim().length > 0
+    ) {
+      return next();
+    }
+
+    // 5. Verify CSRF token for all other unsafe methods (cookie-authenticated requests)
     const cookieToken = req.cookies?.csrfToken;
     const headerToken =
       req.headers['x-csrf-token'] || req.headers['X-CSRF-Token'];
