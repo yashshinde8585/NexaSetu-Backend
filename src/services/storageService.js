@@ -1,8 +1,18 @@
+const path = require('path');
+const crypto = require('crypto');
 const supabase = require('../config/supabase');
 const Workspace = require('../models/Workspace');
 const AppError = require('../utils/appError');
 const logger = require('../utils/logger');
 const { STORAGE_CONSTANTS } = require('../utils/constants');
+
+const ALLOWED_IMAGE_MIME_TYPES = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/jpg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+  ['image/gif', 'gif'],
+]);
 
 const withTimeout = async (promise, timeoutMs = 8000) => {
   let timeout;
@@ -22,15 +32,45 @@ const withTimeout = async (promise, timeoutMs = 8000) => {
   }
 };
 
-const uploadFile = async (fileBuffer, originalName, bucket = 'avatars') => {
+const uploadFile = async (
+  fileBuffer,
+  originalName = 'avatar.png',
+  bucket = 'avatars',
+  mimeType = null
+) => {
   try {
-    const fileExt = originalName.split('.').pop();
-    const fileName = `${uuidv4()}.${fileExt}`;
+    if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length === 0) {
+      throw new AppError('Uploaded file is empty.', 400);
+    }
+
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      logger.error(
+        '[STORAGE_CONFIG_ERROR]: Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY'
+      );
+      throw new AppError('Cloud storage service is not configured.', 503);
+    }
+
+    const normalizedMime = mimeType ? mimeType.toLowerCase() : null;
+    if (normalizedMime && !ALLOWED_IMAGE_MIME_TYPES.has(normalizedMime)) {
+      throw new AppError(
+        'Only image files (JPEG, PNG, WebP, or GIF) are allowed.',
+        400
+      );
+    }
+
+    const rawExt = path.extname(originalName || '').replace('.', '').toLowerCase();
+    const fileExt =
+      (normalizedMime && ALLOWED_IMAGE_MIME_TYPES.get(normalizedMime)) ||
+      (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(rawExt) ? rawExt : 'png');
+    const contentType =
+      normalizedMime || `image/${fileExt === 'jpg' ? 'jpeg' : fileExt}`;
+
+    const fileName = `${crypto.randomUUID()}.${fileExt}`;
     const filePath = `${bucket}/${fileName}`;
 
-    const { data, error } = await withTimeout(
+    const { error } = await withTimeout(
       supabase.storage.from(bucket).upload(filePath, fileBuffer, {
-        contentType: `image/${fileExt}`,
+        contentType,
         cacheControl: '3600',
         upsert: false,
       }),
@@ -38,8 +78,15 @@ const uploadFile = async (fileBuffer, originalName, bucket = 'avatars') => {
     );
 
     if (error) {
-      logger.error(`[STORAGE_UPLOAD_ERROR]: ${error.message}`);
-      throw new Error('FAILED_TO_UPLOAD_TO_CLOUD_STORAGE');
+      logger.error(`[STORAGE_UPLOAD_ERROR]: ${error.message}`, {
+        bucket,
+        filePath,
+        statusCode: error.statusCode,
+      });
+      throw new AppError(
+        'Failed to upload file to cloud storage. Please try again.',
+        502
+      );
     }
 
     const { data: publicUrlData } = supabase.storage
@@ -49,7 +96,11 @@ const uploadFile = async (fileBuffer, originalName, bucket = 'avatars') => {
     return publicUrlData.publicUrl;
   } catch (err) {
     logger.error(`[STORAGE_SERVICE_ERROR]: ${err.message}`);
-    throw err;
+    if (err instanceof AppError) throw err;
+    if (err.message === 'Storage request timed out') {
+      throw new AppError('Storage upload timed out. Please try again.', 504);
+    }
+    throw new AppError('Failed to process file upload.', 500);
   }
 };
 
@@ -181,7 +232,7 @@ const getSignedUploadUrl = async (
   fileSize
 ) => {
   const fileExt = fileName.split('.').pop();
-  const storagePath = `${workspaceId}/${projectId}/${taskId}/${uuidv4()}.${fileExt}`;
+  const storagePath = `${workspaceId}/${projectId}/${taskId}/${crypto.randomUUID()}.${fileExt}`;
 
   const { data, error } = await withTimeout(
     supabase.storage

@@ -22,7 +22,7 @@ exports.extractTask = async (req, res) => {
 
     const fastController = new AbortController();
     const fastSignal = fastController.signal;
-    const fastTimeout = setTimeout(() => fastController.abort(), 3000);
+    const fastTimeout = setTimeout(() => fastController.abort(), 10000);
 
     try {
       const suggestion = await aiService.extractTaskFromText(text, fastSignal);

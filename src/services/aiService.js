@@ -45,23 +45,92 @@ aiBreaker.on('close', () =>
   logger.info('[AI-Breaker] Circuit closed - AI services restored')
 );
 
-const parseAndFormatAIResponse = (text) => {
+const buildDistinctDescription = (title, rawText, type) => {
+  const normalizedTitle = title.trim().toLowerCase().replace(/[.!?]+$/, '');
+  const normalizedRaw = rawText.trim().toLowerCase().replace(/[.!?]+$/, '');
+
+  // If raw text already contains substantially more context than the title, preserve it cleanly
+  if (rawText.length > title.length + 15 && normalizedRaw !== normalizedTitle) {
+    return rawText.trim().substring(0, 500);
+  }
+
+  if (type === 'bug') {
+    return `Investigate and resolve the issue: ${title}. Identify the root cause, implement a safe fix, and verify with regression tests.`;
+  }
+  if (type === 'story') {
+    return `Implement the requested functionality for ${title}. Define the required API/UI behavior, handle edge cases, and validate that acceptance criteria are met.`;
+  }
+  return `Complete the task: ${title}. Review requirements, implement the necessary changes, and verify the expected outcome.`;
+};
+
+const toConciseTitle = (text) => {
+  const cleaned = text
+    .split('\n')[0]
+    .replace(/^[#*\-•\s]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Prefer the first sentence or clause when input is multi-sentence
+  const firstClause = cleaned.split(/(?<=[.!?])\s+|\s+-\s+|\s*;\s*/)[0].trim();
+  const base = (firstClause.length > 3 ? firstClause : cleaned).replace(
+    /[.!?]+$/,
+    ''
+  );
+
+  let title = base;
+  if (title.length > 72) {
+    const sliced = title.substring(0, 72);
+    const lastSpace = sliced.lastIndexOf(' ');
+    title = (lastSpace > 20 ? sliced.substring(0, lastSpace) : sliced).trim();
+  }
+
+  if (!title) return 'Untitled Task';
+  return title.charAt(0).toUpperCase() + title.slice(1);
+};
+
+const parseAndFormatAIResponse = (text, fallbackSource = '') => {
   const parsed = aiHelpers.extractAndParseJSON(text);
   if (!parsed) return null;
 
-  let status = parsed.status || 'todo';
   const validStatuses = ['todo', 'in_progress', 'in_review', 'done'];
-  if (!validStatuses.includes(status)) {
-    status = 'todo';
+  const validPriorities = ['low', 'medium', 'high', 'urgent'];
+  const validTypes = ['epic', 'story', 'task', 'bug', 'spike', 'tech_debt'];
+
+  const status = validStatuses.includes(parsed.status) ? parsed.status : 'todo';
+  const priority = validPriorities.includes(parsed.priority)
+    ? parsed.priority
+    : 'medium';
+  const type = validTypes.includes(parsed.type) ? parsed.type : 'task';
+
+  const title = String(parsed.title || 'Untitled Task')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .substring(0, 100);
+  let description = String(parsed.description || '')
+    .trim()
+    .substring(0, 500);
+
+  if (
+    !description ||
+    description.toLowerCase().replace(/[.!?]+$/, '') ===
+      title.toLowerCase().replace(/[.!?]+$/, '')
+  ) {
+    description = buildDistinctDescription(
+      title,
+      fallbackSource || description,
+      type
+    ).substring(0, 500);
   }
 
   return {
-    title: (parsed.title || 'Untitled Task').substring(0, 100),
-    description: (parsed.description || '').substring(0, 500),
-    status: status,
-    priority: parsed.priority || 'medium',
-    type: parsed.type || 'task',
-    estimatedDuration: parsed.estimatedDuration || 30,
+    title: title || 'Untitled Task',
+    description,
+    status,
+    priority,
+    type,
+    estimatedDuration: Number.isFinite(Number(parsed.estimatedDuration))
+      ? Number(parsed.estimatedDuration)
+      : 30,
   };
 };
 
@@ -78,11 +147,7 @@ const generateHeuristicTask = (text) => {
   }
 
   const clean = text.trim();
-  const firstLine = clean
-    .split('\n')[0]
-    .replace(/^[#*\-•\s]+/, '')
-    .trim();
-  const title = (firstLine.length > 3 ? firstLine : clean).substring(0, 100);
+  const title = toConciseTitle(clean).substring(0, 100);
 
   const lower = clean.toLowerCase();
   const isBug =
@@ -96,12 +161,18 @@ const generateHeuristicTask = (text) => {
   const isFeature =
     /\b(feature|add|create|implement|build|support|new)\b/i.test(lower);
 
+  const type = isBug ? 'bug' : isFeature ? 'story' : 'task';
+  const description = buildDistinctDescription(title, clean, type).substring(
+    0,
+    500
+  );
+
   return {
     title: title || 'Untitled Task',
-    description: clean.substring(0, 500),
+    description,
     status: 'todo',
     priority: isUrgent ? 'high' : isBug ? 'high' : 'medium',
-    type: isBug ? 'bug' : isFeature ? 'story' : 'task',
+    type,
     estimatedDuration: isBug ? 45 : 30,
   };
 };
@@ -156,8 +227,11 @@ exports.extractTaskFromText = async (text, signal = null) => {
   ];
 
   try {
-    const response = await aiBreaker.fire(messages, { signal });
-    const result = parseAndFormatAIResponse(response.content);
+    const response = await aiBreaker.fire(messages, {
+      signal,
+      max_tokens: 900,
+    });
+    const result = parseAndFormatAIResponse(response.content, cleanInput);
 
     if (!result) {
       throw new Error('Failed to parse extracted task data');
