@@ -168,7 +168,9 @@ exports.updateAvatar = catchAsync(async (req, res, next) => {
 
   const publicUrl = await storageService.uploadFile(
     req.file.buffer,
-    req.file.originalname
+    req.file.originalname,
+    'avatars',
+    req.file.mimetype
   );
 
   if (req.user.profilePicture) {
@@ -178,6 +180,7 @@ exports.updateAvatar = catchAsync(async (req, res, next) => {
   }
 
   const updatedUser = await authService.updateAvatar(req.user, publicUrl);
+  logger.info(`[AVATAR_UPDATED] User ${req.user._id} updated profile picture`);
 
   return ResponseBuilder.success(
     res,
