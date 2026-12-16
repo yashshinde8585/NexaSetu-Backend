@@ -9,18 +9,21 @@ const MAX_RETRIES = 2;
 
 const MODEL_FALLBACK_LIST = [
   'openai/gpt-oss-20b',
-  'qwen/qwen3.8-27b',
   'openai/gpt-oss-120b',
-  'llama-3.1-8b-instant',
   'llama-3.3-70b-versatile',
 ];
 
 const baseUrl = GROQ_URL;
 
 const generateCompletion = async (messages, options = {}) => {
-  const apiKey = process.env.GROQ_API_KEY;
+  const apiKey = (process.env.GROQ_API_KEY || '')
+    .trim()
+    .replace(/^["']|["']$/g, '');
   if (!apiKey) {
-    throw new Error('AI API Key missing. Please set GROQ_API_KEY in .env');
+    const err = new Error('AI API Key missing. Please set GROQ_API_KEY in .env');
+    err.statusCode = 503;
+    err.code = 'AI_KEY_MISSING';
+    throw err;
   }
 
   const {
@@ -80,6 +83,19 @@ const generateCompletion = async (messages, options = {}) => {
           error.code === 'ECONNABORTED' || error.message.includes('timeout');
         const res = error.response;
         const data = res?.data;
+
+        if (res?.status === 401 || res?.status === 403) {
+          const providerMsg = data?.error?.message || error.message;
+          logger.error(
+            `[AI-Client] Authentication failed (${res.status}): ${providerMsg}. Verify GROQ_API_KEY.`
+          );
+          const authErr = new Error(
+            `AI Provider Authentication Error (${res.status}): ${providerMsg}`
+          );
+          authErr.statusCode = 502;
+          authErr.code = 'AI_PROVIDER_AUTH_ERROR';
+          throw authErr;
+        }
 
         if (
           res?.status === 404 ||
