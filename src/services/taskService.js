@@ -2,8 +2,10 @@ const mongoose = require('mongoose');
 const Task = require('../models/Task');
 const Project = require('../models/Project');
 const Sprint = require('../models/Sprint');
+const User = require('../models/User');
 const Notification = require('../models/Notification');
 const TaskStatusHistory = require('../models/TaskStatusHistory');
+const { PERMISSIONS, ROLE_PERMISSIONS } = require('../config/permissions');
 const AgentOrchestrator = require('../services/agentOrchestrator');
 const directiveService = require('../services/directiveService');
 const { getIO, EVENTS } = require('../socket');
@@ -421,8 +423,15 @@ const getTasks = async (user, projectId, sprintId, page = 1, limit = 50) => {
 
 const getTaskById = async (user, id) => {
   const task = await Task.findById(id)
-    .populate('project', 'name key createdBy')
-    .populate('assignedUser', 'name email')
+    .populate({
+      path: 'project',
+      select: 'name key createdBy members',
+      populate: {
+        path: 'members',
+        select: 'name email role jobTitle profilePicture status',
+      },
+    })
+    .populate('assignedUser', 'name email role profilePicture')
     .populate('createdBy', 'name email')
     .populate('sprint', 'name startDate endDate status');
 
@@ -493,6 +502,49 @@ const updateTask = async (user, id, data) => {
         : data[field];
     }
   });
+
+  if (updateData.assignedUser !== undefined) {
+    const rolePerms = ROLE_PERMISSIONS[user?.role];
+    const hasAssignPerm =
+      user?.permissions?.includes('*') ||
+      user?.permissions?.includes(PERMISSIONS.ASSIGN_TASKS) ||
+      !rolePerms ||
+      rolePerms.includes('*') ||
+      rolePerms.includes(PERMISSIONS.ASSIGN_TASKS);
+
+    if (!hasAssignPerm) {
+      throw new AppError(
+        'Access Denied: You do not have permission to assign tasks.',
+        403
+      );
+    }
+
+    if (updateData.assignedUser === '') {
+      updateData.assignedUser = null;
+    }
+
+    if (updateData.assignedUser !== null) {
+      if (!mongoose.Types.ObjectId.isValid(updateData.assignedUser)) {
+        throw new AppError('Invalid assignee ID format.', 400);
+      }
+      const targetAssignee = await User.findOne({
+        _id: updateData.assignedUser,
+        workspaceId: project.workspaceId,
+      }).select('_id name status');
+      if (!targetAssignee) {
+        throw new AppError(
+          'Selected assignee not found in this workspace.',
+          404
+        );
+      }
+      if (targetAssignee.status === 'Deactivated') {
+        throw new AppError(
+          'Cannot assign task to a deactivated member.',
+          400
+        );
+      }
+    }
+  }
 
   if (updateData.sprint !== undefined && updateData.sprint !== null) {
     if (!mongoose.Types.ObjectId.isValid(updateData.sprint)) {
@@ -587,7 +639,7 @@ const updateTask = async (user, id, data) => {
       returnDocument: 'after',
       runValidators: true,
     }
-  ).populate('assignedUser', 'name email');
+  ).populate('assignedUser', 'name email role profilePicture');
 
   if (!updatedTask) {
     throw new AppError(
@@ -612,7 +664,7 @@ const updateTask = async (user, id, data) => {
       recipient: updateData.assignedUser,
       sender: user._id,
       type: 'TASK_ASSIGNED',
-      title: user.name,
+      title: user.name || 'Team Member',
       message: `[${ticketId}] ${updatedTask.title}`,
       link: `/task/${updatedTask._id}`,
       workspaceId: user.workspaceId,
@@ -729,6 +781,7 @@ const getMyTasks = async (user, scope, page = 1, limit = 20) => {
     .skip(skip)
     .limit(limitValue)
     .populate('project', 'name key')
+    .populate('sprint', 'name status')
     .populate('assignedUser', 'name email')
     .lean();
 

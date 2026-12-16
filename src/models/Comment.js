@@ -13,6 +13,11 @@ const commentSchema = new mongoose.Schema({
     ref: 'User',
     required: [true, 'Comment must have an author'],
   },
+  recipient: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+  },
   content: {
     type: String,
     required: [true, 'Comment content cannot be empty'],
