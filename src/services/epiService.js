@@ -1,12 +1,48 @@
+const mongoose = require('mongoose');
 const Task = require('../models/Task');
 const Sprint = require('../models/Sprint');
 const aiService = require('./aiService');
+const AppError = require('../utils/appError');
 const prompts = require('../config/prompts.json');
 const {
   cacheManager,
   invalidateCache,
 } = require('../middlewares/cacheMiddleware');
 const logger = require('../utils/logger');
+
+const ensureValidId = (id, label = 'Resource') => {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError(`Invalid ${label} ID`, 400);
+  }
+};
+
+const buildTaskFallbackExplanation = (task, isDelayed, blockersCount) => {
+  const statusLabel = (task.status || 'todo').replace(/_/g, ' ');
+  const priorityLabel = task.priority || 'medium';
+  const blockerText =
+    blockersCount > 0
+      ? `${blockersCount} unresolved ${blockersCount === 1 ? 'dependency is' : 'dependencies are'} blocking progress`
+      : 'no unresolved dependencies are currently blocking progress';
+  const delayText = isDelayed
+    ? 'This task is past its due date and should be prioritized immediately.'
+    : task.dueDate
+      ? `Target due date is ${task.dueDate.toDateString()}.`
+      : 'No due date is currently scheduled.';
+
+  return `Task "${task.title}" is currently in ${statusLabel} with ${priorityLabel} priority, and ${blockerText}. ${delayText}`;
+};
+
+const buildTaskFallbackHelp = (task) => {
+  const goalText = task.sprint?.goal
+    ? `aligned with sprint goal "${task.sprint.goal}"`
+    : 'to meet the acceptance criteria';
+  return [
+    `1. **Review Scope & Requirements**: Confirm the expected behavior and edge cases for "${task.title}" ${goalText}.`,
+    '2. **Prepare Implementation**: Identify the affected modules, API endpoints, and state/data models before editing.',
+    '3. **Implement & Validate**: Make focused changes, add proper error handling, and verify inputs/outputs locally.',
+    '4. **Test & Verify**: Run the relevant unit and integration tests and confirm no regressions before marking done.',
+  ].join('\n');
+};
 
 const formatTemplate = (template, data) => {
   let result = template;
@@ -17,8 +53,9 @@ const formatTemplate = (template, data) => {
 };
 
 exports.getSprintEPI = async (sprintId) => {
+  ensureValidId(sprintId, 'sprint');
   const sprint = await Sprint.findById(sprintId);
-  if (!sprint) throw new Error('Sprint not found');
+  if (!sprint) throw new AppError('Sprint not found', 404);
 
   const workspaceId = sprint.workspaceId || 'global';
   const cacheKey = cacheManager.generateKey(workspaceId, 'epi', sprintId);
@@ -82,10 +119,17 @@ exports.getSprintEPI = async (sprintId) => {
     });
 
     const [narrative, predictions, suggestedActions] = await Promise.all([
-      aiService.processPrompt(prompts.system.EPI_ENGINE, userPrompt, {
-        highReasoning: false,
-        temperature: 0.4,
-      }),
+      aiService
+        .processPrompt(prompts.system.EPI_ENGINE, userPrompt, {
+          highReasoning: false,
+          temperature: 0.4,
+        })
+        .catch((err) => {
+          logger.warn(
+            `[EPI-Service] Sprint narrative AI fallback for ${sprintId}: ${err.message}`
+          );
+          return `${sprint.name} is ${completionPercentage.toFixed(0)}% complete with ${timeElapsedPercentage.toFixed(0)}% of sprint time elapsed (health score: ${sprint.healthScore ?? 'N/A'}). ${criticalPathSummary.length > 0 ? `Focus on clearing ${criticalPathSummary.length} active blocker(s) next.` : 'Keep progressing remaining sprint tasks toward the goal.'}`;
+        }),
       getPredictiveAnalysis(sprintId, tasks, sprint),
       getSuggestedActions(sprintId, criticalPathSummary, tasks),
     ]);
@@ -143,11 +187,21 @@ const getPredictiveAnalysis = async (sprintId, tasks, sprint) => {
     daysRemaining: Math.ceil(remainingDays),
   });
 
-  const foresight = await aiService.processPrompt(
-    prompts.system.FORESIGHT_ENGINE,
-    userPrompt,
-    { highReasoning: false, temperature: 0.1 }
-  );
+  const foresight = await aiService
+    .processPrompt(prompts.system.FORESIGHT_ENGINE, userPrompt, {
+      highReasoning: false,
+      temperature: 0.1,
+    })
+    .catch((err) => {
+      logger.warn(
+        `[EPI-Service] Foresight AI fallback for ${sprintId}: ${err.message}`
+      );
+      return [
+        `### Top 2 Risks for the Next ${Math.ceil(remainingDays)} days:`,
+        `- ${remainingTasks.length} task(s) remain with ${requiredVelocity.toFixed(1)} effort units/day required vs. ${velocityPerDay.toFixed(1)} units/day current pace.`,
+        `- ${remainingTasks.filter((t) => t.dependencies?.length > 0).length} pending task(s) have active dependencies that could delay delivery.`,
+      ].join('\n');
+    });
 
   return {
     riskLevel:
@@ -237,10 +291,14 @@ exports.executeAction = async (actionType, metadata) => {
 };
 
 exports.getTaskEPI = async (taskId) => {
+  ensureValidId(taskId, 'task');
   const task = await Task.findById(taskId).populate('dependencies');
-  if (!task) throw new Error('Task not found');
+  if (!task) throw new AppError('Task not found', 404);
+  const blockersCount = task.dependencies.filter(
+    (d) => d.status !== 'done'
+  ).length;
   const isDelayed =
-    task.dueDate && new Date() > task.dueDate && task.status !== 'done';
+    Boolean(task.dueDate && new Date() > task.dueDate && task.status !== 'done');
 
   const userPrompt = formatTemplate(prompts.templates.TASK_EXPLANATION, {
     title: task.title,
@@ -248,26 +306,39 @@ exports.getTaskEPI = async (taskId) => {
     status: task.status,
     priority: task.priority,
     dueDate: task.dueDate ? task.dueDate.toDateString() : 'None',
-    blockerCount: task.dependencies.filter((d) => d.status !== 'done').length,
+    blockerCount: blockersCount,
     history: JSON.stringify(task.timelineHistory?.slice(-3)),
   });
 
-  const explanation = await aiService.processPrompt(
-    prompts.system.ROOT_CAUSE_ANALYST,
-    userPrompt,
-    { highReasoning: false, temperature: 0.3 }
-  );
+  let explanation;
+  let fallback = false;
+  try {
+    explanation = await aiService.processPrompt(
+      prompts.system.ROOT_CAUSE_ANALYST,
+      userPrompt,
+      { highReasoning: false, temperature: 0.3 }
+    );
+  } catch (err) {
+    logger.warn(
+      `[EPI-Service] Task EPI AI fallback for ${taskId}: ${err.message}`
+    );
+    explanation = buildTaskFallbackExplanation(task, isDelayed, blockersCount);
+    fallback = true;
+  }
+
   return {
     taskId: task._id,
     isDelayed,
-    blockersCount: task.dependencies.filter((d) => d.status !== 'done').length,
+    blockersCount,
     explanation,
+    ...(fallback ? { fallback: true } : {}),
   };
 };
 
 exports.getTaskImplementationHelp = async (taskId) => {
+  ensureValidId(taskId, 'task');
   const task = await Task.findById(taskId).populate('sprint');
-  if (!task) throw new Error('Task not found');
+  if (!task) throw new AppError('Task not found', 404);
 
   const userPrompt = formatTemplate(prompts.templates.IMPLEMENTATION_HELP, {
     title: task.title,
@@ -275,41 +346,70 @@ exports.getTaskImplementationHelp = async (taskId) => {
     goal: task.sprint?.goal || 'General project delivery',
   });
 
-  const help = await aiService.processPrompt(
-    prompts.system.IMPLEMENTATION_ADVISOR ||
-      'You are a Senior Technical Consultant helping a developer finish a task.',
-    userPrompt,
-    { highReasoning: true, temperature: 0.3 }
-  );
+  let help;
+  let fallback = false;
+  try {
+    help = await aiService.processPrompt(
+      prompts.system.IMPLEMENTATION_ADVISOR ||
+        'You are a Senior Technical Consultant helping a developer finish a task.',
+      userPrompt,
+      { highReasoning: true, temperature: 0.3 }
+    );
+  } catch (err) {
+    logger.warn(
+      `[EPI-Service] Task implementation help AI fallback for ${taskId}: ${err.message}`
+    );
+    help = buildTaskFallbackHelp(task);
+    fallback = true;
+  }
 
-  return { taskId: task._id, implementationPlan: help };
+  return {
+    taskId: task._id,
+    implementationPlan: help,
+    ...(fallback ? { fallback: true } : {}),
+  };
 };
 
 exports.generateNarrativeReport = async (
   sprintId,
   stakeholderType = 'EXECUTIVE'
 ) => {
+  ensureValidId(sprintId, 'sprint');
   const sprint = await Sprint.findById(sprintId);
-  if (!sprint) throw new Error('Sprint not found');
+  if (!sprint) throw new AppError('Sprint not found', 404);
   const tasks = await Task.find({ sprint: sprintId });
+
+  const doneCount = tasks.filter((t) => t.status === 'done').length;
+  const riskCount = tasks.filter(
+    (t) => t.dueDate && new Date() > t.dueDate && t.status !== 'done'
+  ).length;
 
   const userPrompt = formatTemplate(prompts.templates.STAKEHOLDER_REPORT, {
     name: sprint.name,
-    doneCount: tasks.filter((t) => t.status === 'done').length,
+    doneCount,
     totalCount: tasks.length,
-    riskCount: tasks.filter(
-      (t) => t.dueDate && new Date() > t.dueDate && t.status !== 'done'
-    ).length,
+    riskCount,
     goal: sprint.goal,
   });
 
   const systemPrompt =
     prompts.system.STAKEHOLDER_BRIEFING[stakeholderType] ||
     prompts.system.STAKEHOLDER_BRIEFING.EXECUTIVE;
-  const content = await aiService.processPrompt(systemPrompt, userPrompt, {
-    highReasoning: true,
-    temperature: 0.7,
-  });
+
+  let content;
+  let fallback = false;
+  try {
+    content = await aiService.processPrompt(systemPrompt, userPrompt, {
+      highReasoning: true,
+      temperature: 0.7,
+    });
+  } catch (err) {
+    logger.warn(
+      `[EPI-Service] Narrative report AI fallback for ${sprintId}: ${err.message}`
+    );
+    content = `${sprint.name} (${stakeholderType} summary): ${doneCount} of ${tasks.length} tasks are completed, with ${riskCount} item(s) past due. Sprint goal: ${sprint.goal || 'Deliver committed sprint scope'}.`;
+    fallback = true;
+  }
 
   return {
     sprint: sprint.name,
@@ -317,8 +417,9 @@ exports.generateNarrativeReport = async (
     content,
     summary: {
       total: tasks.length,
-      done: tasks.filter((t) => t.status === 'done').length,
+      done: doneCount,
     },
     generatedAt: new Date(),
+    ...(fallback ? { fallback: true } : {}),
   };
 };

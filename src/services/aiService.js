@@ -267,7 +267,7 @@ exports.processPrompt = async (systemPrompt, userPrompt, config = {}) => {
 
   const primaryModel = highReasoning
     ? 'llama-3.3-70b-versatile'
-    : 'llama-3.1-8b-instant';
+    : 'openai/gpt-oss-20b';
   const models = [
     primaryModel,
     ...aiClient.getFallbackModels().filter((m) => m !== primaryModel),
