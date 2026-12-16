@@ -21,8 +21,8 @@ exports.getSprintEPI = async (req, res) => {
       data,
     });
   } catch (error) {
-    logger.error('[EPIController] getSprintEPI failed: %o', error);
-    res.status(500).json({
+    logger.error('[EPIController] getSprintEPI failed: %s', error.message);
+    res.status(error.statusCode || 500).json({
       status: 'error',
       message:
         error.message || 'Internal server error while generating Sprint EPI',
@@ -45,8 +45,8 @@ exports.getTaskEPI = async (req, res) => {
       data,
     });
   } catch (error) {
-    logger.error('[EPIController] getTaskEPI failed: %o', error);
-    res.status(500).json({
+    logger.error('[EPIController] getTaskEPI failed: %s', error.message);
+    res.status(error.statusCode || 500).json({
       status: 'error',
       message:
         error.message || 'Internal server error while generating Task EPI',
@@ -69,8 +69,8 @@ exports.getTaskHelp = async (req, res) => {
       data,
     });
   } catch (error) {
-    logger.error('[EPIController] getTaskHelp failed: %o', error);
-    res.status(500).json({
+    logger.error('[EPIController] getTaskHelp failed: %s', error.message);
+    res.status(error.statusCode || 500).json({
       status: 'error',
       message:
         error.message || 'Internal server error while generating Task Help',
@@ -113,10 +113,13 @@ exports.getNarrativeReport = async (req, res) => {
       data: report,
     });
   } catch (error) {
-    logger.error('[EPIController] getNarrativeReport failed: %o', error);
-    res.status(500).json({
+    logger.error(
+      '[EPIController] getNarrativeReport failed: %s',
+      error.message
+    );
+    res.status(error.statusCode || 500).json({
       status: 'error',
-      message: 'Failed to generate stakeholder report',
+      message: error.message || 'Failed to generate stakeholder report',
     });
   }
 };

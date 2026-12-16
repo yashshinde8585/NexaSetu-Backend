@@ -10,7 +10,7 @@ const createTaskSchema = z
     description: z.string().max(5000, 'Description is too long').optional(),
     project: z.string().min(24, 'Invalid project ID format'),
     status: z.enum(['todo', 'in_progress', 'in_review', 'done']).optional(),
-    assignedUser: z.string().optional(),
+    assignedUser: z.string().nullable().optional(),
     sprint: z.string().nullable().optional(),
     dueDate: z
       .string()
@@ -55,7 +55,7 @@ const updateTaskSchema = z
     title: z.string().min(1).max(200).optional(),
     description: z.string().max(5000, 'Description is too long').optional(),
     status: z.enum(['todo', 'in_progress', 'in_review', 'done']).optional(),
-    assignedUser: z.string().optional(),
+    assignedUser: z.string().nullable().optional(),
     sprint: z.string().nullable().optional(),
     dueDate: z
       .string()

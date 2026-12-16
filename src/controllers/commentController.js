@@ -1,9 +1,12 @@
 const commentService = require('../services/commentService');
 const catchAsync = require('../utils/catchAsync');
 
-// Fetches the chronological discussion feed and activity log for a specific mission identifier.
+// Fetches the chronological discussion feed and activity log for a specific task.
 exports.getTaskComments = catchAsync(async (req, res, next) => {
-  const result = await commentService.getTaskComments(req.params.taskId);
+  const result = await commentService.getTaskComments(
+    req.params.taskId,
+    req.user
+  );
 
   res.status(200).json({
     status: 'success',
@@ -18,7 +21,8 @@ exports.addComment = catchAsync(async (req, res, next) => {
   const comment = await commentService.addComment(
     req.user,
     req.params.taskId,
-    req.body.content
+    req.body.content,
+    req.body.recipientId
   );
 
   res.status(201).json({
